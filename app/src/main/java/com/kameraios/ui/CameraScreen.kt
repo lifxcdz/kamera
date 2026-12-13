@@ -65,6 +65,7 @@ import com.kameraios.camera.CaptureMode
 import com.kameraios.camera.StabMode
 import com.kameraios.media.MediaItem
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 
 @Composable
 fun CameraScreen(
@@ -75,40 +76,29 @@ fun CameraScreen(
 ) {
     val owner = LocalLifecycleOwner.current
     val ctx = LocalContext.current
-    val density = LocalDensity.current
     val video = ctl.mode == CaptureMode.VIDEO
 
     val previewView = remember {
         PreviewView(ctx).apply {
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-            scaleType = PreviewView.ScaleType.FIT_CENTER
+            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
+            scaleType = PreviewView.ScaleType.FILL_CENTER
         }
     }
-    LaunchedEffect(Unit) { ctl.bind(owner, previewView) }
-    DisposableEffect(Unit) { onDispose { ctl.unbind() } }
 
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
-    var boxPos by remember { mutableStateOf(Offset.Zero) }
-    val panels = remember { mutableStateMapOf<String, Rect>() }
 
-    // Kirim posisi panel kaca ke GPU (uv, sumbu y ke atas)
+    // Kamera dibuka setelah ukuran layar diketahui, supaya rasio video = rasio layar HP ini
     LaunchedEffect(Unit) {
-        snapshotFlow { Triple(panels.toMap(), boxSize, boxPos) }.collect { (p, s, pos) ->
-            if (s.width == 0 || s.height == 0) return@collect
-            val w = s.width.toFloat()
-            val h = s.height.toFloat()
-            val rects = p.values.map { r ->
-                floatArrayOf(
-                    (r.left - pos.x) / w,
-                    1f - (r.bottom - pos.y) / h,
-                    (r.right - pos.x) / w,
-                    1f - (r.top - pos.y) / h,
-                )
-            }
-            val radUv = with(density) { GlassCorner.toPx() } / h
-            ctl.processor.setGlass(rects, radUv)
+        snapshotFlow { boxSize }.first { it.width > 0 && it.height > 0 }
+        if (ctl.mode == CaptureMode.VIDEO) ctl.setViewSize(boxSize.width, boxSize.height)
+        ctl.bind(owner, previewView)
+    }
+    LaunchedEffect(boxSize, video) {
+        if (video && boxSize.width > 0 && boxSize.height > 0) {
+            ctl.updateViewSize(boxSize.width, boxSize.height)
         }
     }
+    DisposableEffect(Unit) { onDispose { ctl.unbind() } }
 
     // Pesan singkat
     val msg = ctl.message
@@ -116,14 +106,14 @@ fun CameraScreen(
         if (msg != null) { delay(2500); ctl.message = null }
     }
 
-    Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.TopCenter) {
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        // ---------------- preview ----------------
+        // Video: memenuhi seluruh layar (mengikuti ukuran tiap HP). Foto: 3:4 di atas.
         Box(
-            Modifier
-                .fillMaxWidth()
-                .aspectRatio(if (video) 9f / 16f else 3f / 4f)
-                .onSizeChanged { boxSize = it }
-                .onGloballyPositioned { boxPos = it.positionInWindow() }
-                .clip(RoundedCornerShape(0.dp)),
+            (if (video) Modifier.fillMaxSize()
+            else Modifier.fillMaxWidth().statusBarsPadding().aspectRatio(3f / 4f))
+                .align(Alignment.TopCenter)
+                .onSizeChanged { if (video) boxSize = it else if (boxSize == IntSize.Zero) boxSize = it },
         ) {
             AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
 
@@ -159,155 +149,151 @@ fun CameraScreen(
                     drawCircle(Color.White.copy(alpha = 0.85f), 7.dp.toPx(), c, style = Stroke(1.6.dp.toPx()))
                 }
             }
+        }
 
-            // ---------------- panel atas ----------------
-            GlassPanel(
-                key = "top",
-                panels = panels,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
-                    .fillMaxWidth()
-                    .height(56.dp),
+        // ---------------- panel atas ----------------
+        GlassPanel(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .fillMaxWidth()
+                .height(56.dp),
+        ) {
+            Row(
+                Modifier.fillMaxSize().padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(
-                    Modifier.fillMaxSize().padding(horizontal = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (video) {
-                        GlassChip(
-                            "Stabil: ${ctl.stab.label}",
-                            selected = ctl.stab != StabMode.OFF,
-                            onClick = { ctl.cycleStab() },
-                        )
-                        GlassChip(
-                            "Sinematik",
-                            selected = ctl.cinematic,
-                            onClick = { ctl.toggleCinematic() },
-                        )
-                    }
-                    Box(Modifier.weight(1f))
-                    Box(
-                        Modifier.size(40.dp).liquidPress { ctl.flip() }
-                            .clip(CircleShape).background(Color.White.copy(alpha = 0.12f)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Filled.FlipCameraAndroid, contentDescription = "Balik kamera", tint = Color.White)
-                    }
-                }
-            }
-
-            // Timer rekam
-            if (ctl.isRecording) {
-                Box(
-                    Modifier
-                        .align(Alignment.TopCenter)
-                        .statusBarsPadding()
-                        .padding(top = 76.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xCCFF3B30))
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                ) {
-                    Text(
-                        "%02d:%02d".format(ctl.seconds / 60, ctl.seconds % 60),
-                        color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                if (video) {
+                    GlassChip(
+                        "Stabil: ${ctl.stab.label}",
+                        selected = ctl.stab != StabMode.OFF,
+                        onClick = { ctl.cycleStab() },
+                    )
+                    GlassChip(
+                        "Sinematik",
+                        selected = ctl.cinematic,
+                        onClick = { ctl.toggleCinematic() },
                     )
                 }
-            }
-
-            // Toast
-            if (msg != null) {
+                Box(Modifier.weight(1f))
                 Box(
-                    Modifier.align(Alignment.Center)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0xCC000000))
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                ) { Text(msg, color = Color.White, fontSize = 14.sp) }
-            }
-
-            // ---------------- panel bawah ----------------
-            GlassPanel(
-                key = "bottom",
-                panels = panels,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(12.dp)
-                    .fillMaxWidth(),
-            ) {
-                Column(
-                    Modifier.fillMaxWidth().padding(vertical = 14.dp, horizontal = 16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    Modifier.size(40.dp).liquidPress { ctl.flip() }
+                        .clip(CircleShape).background(Color.White.copy(alpha = 0.12f)),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    if (video && ctl.cinematic) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("ƒ", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                            Slider(
-                                value = ctl.blur,
-                                onValueChange = { ctl.changeBlur(it) },
-                                modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
-                                colors = SliderDefaults.colors(
-                                    thumbColor = Color.White,
-                                    activeTrackColor = Color.White,
-                                    inactiveTrackColor = Color.White.copy(alpha = 0.3f),
-                                ),
-                            )
-                            Text("blur", color = Color.White.copy(alpha = 0.8f), fontSize = 12.sp)
-                        }
-                    }
+                    Icon(Icons.Filled.FlipCameraAndroid, contentDescription = "Balik kamera", tint = Color.White)
+                }
+            }
+        }
 
-                    // Zoom
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val stops = buildList {
-                            if (ctl.minZoom < 0.95f) add(ctl.minZoom)
-                            add(1f)
-                            if (ctl.maxZoom >= 2f) add(2f)
-                        }
-                        stops.forEach { z ->
-                            val label = if (z < 1f) "%.1f×".format(z).replace('.', ',') else "${z.toInt()}×"
-                            GlassChip(
-                                label,
-                                selected = kotlin.math.abs(ctl.zoom - z) < 0.08f,
-                                onClick = { ctl.applyZoom(z) },
-                            )
-                        }
-                    }
+        // Timer rekam
+        if (ctl.isRecording) {
+            Box(
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 76.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xCCFF3B30))
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    "%02d:%02d".format(ctl.seconds / 60, ctl.seconds % 60),
+                    color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
 
-                    // Mode
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        GlassChip("FOTO", ctl.mode == CaptureMode.PHOTO) { ctl.changeMode(CaptureMode.PHOTO) }
-                        GlassChip("VIDEO", ctl.mode == CaptureMode.VIDEO) { ctl.changeMode(CaptureMode.VIDEO) }
-                    }
+        // Toast
+        if (msg != null) {
+            Box(
+                Modifier.align(Alignment.Center)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0xCC000000))
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+            ) { Text(msg, color = Color.White, fontSize = 14.sp) }
+        }
 
-                    // Galeri - Rana - (kosong)
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Box(
-                            Modifier.size(52.dp).liquidPress(onOpenGallery)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Color.White.copy(alpha = 0.12f))
-                                .border(1.dp, Color.White.copy(alpha = 0.6f), RoundedCornerShape(14.dp)),
-                        ) {
-                            if (latest != null) {
-                                AsyncImage(
-                                    model = latest.uri, imageLoader = loader, contentDescription = "Galeri",
-                                    contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize(),
-                                )
-                            }
-                        }
-                        Shutter(
-                            video = video,
-                            recording = ctl.isRecording,
-                            onClick = { if (video) ctl.toggleRecord() else ctl.takePhoto() },
+        // ---------------- panel bawah ----------------
+        GlassPanel(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(12.dp)
+                .fillMaxWidth(),
+        ) {
+            Column(
+                Modifier.fillMaxWidth().padding(vertical = 14.dp, horizontal = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (video && ctl.cinematic) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("ƒ", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Slider(
+                            value = ctl.blur,
+                            onValueChange = { ctl.changeBlur(it) },
+                            modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                            colors = SliderDefaults.colors(
+                                thumbColor = Color.White,
+                                activeTrackColor = Color.White,
+                                inactiveTrackColor = Color.White.copy(alpha = 0.3f),
+                            ),
                         )
-                        Box(Modifier.size(52.dp))
+                        Text("blur", color = Color.White.copy(alpha = 0.8f), fontSize = 12.sp)
                     }
+                }
+
+                // Zoom
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val stops = buildList {
+                        if (ctl.minZoom < 0.95f) add(ctl.minZoom)
+                        add(1f)
+                        if (ctl.maxZoom >= 2f) add(2f)
+                    }
+                    stops.forEach { z ->
+                        val label = if (z < 1f) "%.1f×".format(z).replace('.', ',') else "${z.toInt()}×"
+                        GlassChip(
+                            label,
+                            selected = kotlin.math.abs(ctl.zoom - z) < 0.08f,
+                            onClick = { ctl.applyZoom(z) },
+                        )
+                    }
+                }
+
+                // Mode
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassChip("FOTO", ctl.mode == CaptureMode.PHOTO) { ctl.changeMode(CaptureMode.PHOTO) }
+                    GlassChip("VIDEO", ctl.mode == CaptureMode.VIDEO) { ctl.changeMode(CaptureMode.VIDEO) }
+                }
+
+                // Galeri - Rana - (kosong)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Box(
+                        Modifier.size(52.dp).liquidPress(onOpenGallery)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color.White.copy(alpha = 0.12f))
+                            .border(1.dp, Color.White.copy(alpha = 0.6f), RoundedCornerShape(14.dp)),
+                    ) {
+                        if (latest != null) {
+                            AsyncImage(
+                                model = latest.uri, imageLoader = loader, contentDescription = "Galeri",
+                                contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                    }
+                    Shutter(
+                        video = video,
+                        recording = ctl.isRecording,
+                        onClick = { if (video) ctl.toggleRecord() else ctl.takePhoto() },
+                    )
+                    Box(Modifier.size(52.dp))
                 }
             }
         }

@@ -76,6 +76,10 @@ class CameraController(private val context: Context) {
     private var recName = ""
     private var recZoom = 1f
 
+    // Ukuran area preview di layar (px) -> rasio capture mengikuti layar tiap HP
+    private var viewW = 9
+    private var viewH = 16
+
     // ---- state untuk UI ----
     var mode by mutableStateOf(CaptureMode.VIDEO); private set
     var stab by mutableStateOf(StabMode.PRO); private set
@@ -95,6 +99,17 @@ class CameraController(private val context: Context) {
     var autoStabSupported by mutableStateOf(true); private set
 
     // ------------------------------------------------------------------ bind
+
+    fun setViewSize(w: Int, h: Int) {
+        if (w > 0 && h > 0) { viewW = w; viewH = h }
+    }
+
+    /** Dipanggil saat ukuran preview video berubah (mis. beda HP / rotasi) -> rasio rekam ikut layar. */
+    fun updateViewSize(w: Int, h: Int) {
+        if (w <= 0 || h <= 0 || (w == viewW && h == viewH)) return
+        viewW = w; viewH = h
+        if (!isRecording && provider != null && mode == CaptureMode.VIDEO) rebind()
+    }
 
     fun bind(owner: LifecycleOwner, view: PreviewView) {
         this.owner = owner
@@ -138,7 +153,7 @@ class CameraController(private val context: Context) {
             if (focal != null && size != null && focal > 0f) {
                 // Video 9:16 dipotong dari sensor 4:3: sumbu vertikal (portrait) = sisi panjang sensor
                 tanHalfV = size.width / (2f * focal)
-                tanHalfH = tanHalfV * 9f / 16f
+                tanHalfH = tanHalfV * viewW.toFloat() / viewH.toFloat()
             }
             tsRealtime = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
                 CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
@@ -175,7 +190,7 @@ class CameraController(private val context: Context) {
             imageCapture = null
             val preview = previewB.build().also { it.setSurfaceProvider(view.surfaceProvider) }
             useCases.addUseCase(preview).addUseCase(vc)
-            useCases.setViewPort(ViewPort.Builder(Rational(9, 16), Surface.ROTATION_0).build())
+            useCases.setViewPort(ViewPort.Builder(Rational(viewW, viewH), Surface.ROTATION_0).build())
             targets = CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE
         } else {
             val ic = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).build()
@@ -184,9 +199,10 @@ class CameraController(private val context: Context) {
             val preview = previewB.build().also { it.setSurfaceProvider(view.surfaceProvider) }
             useCases.addUseCase(preview).addUseCase(ic)
             useCases.setViewPort(ViewPort.Builder(Rational(3, 4), Surface.ROTATION_0).build())
-            targets = CameraEffect.PREVIEW
+            targets = 0
         }
-        useCases.addEffect(CinematicEffect(processor, targets))
+        // Mode foto: preview langsung dari kamera (tanpa jalur GPU) supaya ringan
+        if (targets != 0) useCases.addEffect(CinematicEffect(processor, targets))
 
         try {
             val cam = p.bindToLifecycle(o, selector, useCases.build())

@@ -320,9 +320,9 @@ class CinematicProcessor : SurfaceProcessor {
             vec3 blurDisc(vec2 uv, float r, float rot) {
                 vec3 sum = vec3(0.0);
                 float ws = 0.0;
-                for (int i = 0; i < 24; i++) {
+                for (int i = 0; i < 16; i++) {
                     float fi = float(i) + 0.5;
-                    float rr = sqrt(fi / 24.0);
+                    float rr = sqrt(fi / 16.0);
                     float a = fi * 2.39996323 + rot;
                     vec2 o = vec2(cos(a) / uAspect, sin(a)) * rr * r;
                     vec3 c = samp(uv + o);

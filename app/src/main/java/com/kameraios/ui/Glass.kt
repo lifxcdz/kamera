@@ -78,7 +78,7 @@ fun GlassPanel(
             .clip(shape)
             .background(
                 Brush.verticalGradient(
-                    listOf(Color.White.copy(alpha = 0.20f), Color.White.copy(alpha = 0.05f)),
+                    listOf(Color.Black.copy(alpha = 0.42f), Color.Black.copy(alpha = 0.30f)),
                 ),
             )
             .drawBehind {
