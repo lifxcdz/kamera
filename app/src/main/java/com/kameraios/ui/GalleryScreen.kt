@@ -121,7 +121,7 @@ fun GalleryScreen(
                         )
                         if (it.isVideo) {
                             Text(
-                                fmt(it.durationMs), color = Color.White, fontSize = 11.sp,
+                                if (it.name.contains("_LIVE")) "LIVE" else fmt(it.durationMs), color = Color.White, fontSize = 11.sp,
                                 modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp)
                                     .clip(CircleShape).background(Color(0x99000000))
                                     .padding(horizontal = 6.dp, vertical = 2.dp),
@@ -207,7 +207,7 @@ fun ViewerScreen(
                 if (item.isVideo) {
                     if (stabilizer == null) {
                         Text(
-                            "Stabilizer galeri tersedia untuk video yang direkam dengan mode Stabil: Pro.",
+                            "Stabilizer sudah diterapkan saat merekam (mode Stabil di kamera).",
                             color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp,
                         )
                     } else {

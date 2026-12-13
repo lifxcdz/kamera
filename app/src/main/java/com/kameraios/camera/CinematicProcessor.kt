@@ -11,26 +11,32 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import androidx.camera.core.CameraEffect
 import androidx.camera.core.SurfaceOutput
 import androidx.camera.core.SurfaceProcessor
 import androidx.camera.core.SurfaceRequest
+import com.kameraios.stab.LiveStabilizer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.Executor
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 private const val TAG = "CinematicProcessor"
 private const val EGL_RECORDABLE_ANDROID = 0x3142
-private const val MAX_GLASS = 3
 
 /**
  * Satu jalur GPU untuk Preview + Video:
- *  - Blur sinematik: area di sekitar titik fokus tajam, sisanya blur bokeh (ala mode Sinematik iPhone).
- *  - Backdrop Liquid Glass: panel UI di atas preview diberi blur frosted + pembiasan di tepinya
- *    (hanya untuk preview, TIDAK masuk ke file video).
+ *  - Stabilizer gyro live (geser/putar balik + crop) -> masuk ke preview dan file video.
+ *  - Blur sinematik berbasis SUBJEK: area benda yang diketuk tetap tajam,
+ *    latar di belakangnya di-blur bokeh (mask dihitung dari gambar kecil, ala mode Sinematik iPhone).
  */
 class CinematicProcessor : SurfaceProcessor {
 
@@ -43,26 +49,12 @@ class CinematicProcessor : SurfaceProcessor {
     @Volatile var focusX = 0.5f          // 0..1, kiri->kanan
     @Volatile var focusY = 0.5f          // 0..1, bawah->atas (koordinat GL)
     @Volatile var strength = 0.7f        // 0..1
-    @Volatile var focusRadius = 0.13f    // dalam satuan tinggi frame
-    @Volatile private var glass = FloatArray(0)   // 4 float per panel: x0,y0,x1,y1 (uv, y ke atas)
-    @Volatile private var glassRad = 0.035f
+    @Volatile var focusRadius = 0.13f
+    @Volatile var stab: LiveStabilizer? = null
+    @Volatile var stabZoom = 1f
+    @Volatile var tsRealtime = true
 
-    @Volatile var firstFrameTsNs = -1L
-    @Volatile private var armed = false
-
-    fun setGlass(rects: List<FloatArray>, radiusUv: Float) {
-        val n = minOf(rects.size, MAX_GLASS)
-        val a = FloatArray(n * 4)
-        for (i in 0 until n) System.arraycopy(rects[i], 0, a, i * 4, 4)
-        glass = a
-        glassRad = radiusUv
-    }
-
-    /** Catat timestamp frame pertama setelah dipanggil (untuk sinkron gyro). */
-    fun armFirstFrame() {
-        firstFrameTsNs = -1L
-        armed = true
-    }
+    private val stabVals = FloatArray(3)
 
     // ---- state GL (hanya diakses di thread GL) ----
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -72,10 +64,10 @@ class CinematicProcessor : SurfaceProcessor {
     private var program = 0
     private var vertexBuf: FloatBuffer? = null
 
-    private var uTex = 0; private var uTexMatrix = 0; private var uAspect = 0
-    private var uCinematic = 0; private var uFocus = 0; private var uFocusRadius = 0
-    private var uStrength = 0; private var uIsPreview = 0; private var uGlassCount = 0
-    private var uGlass = 0; private var uGlassRad = 0; private var aPosition = 0
+    private var uTex = 0; private var uMask = 0; private var uTexMatrix = 0; private var uAspect = 0
+    private var uCinematic = 0; private var uStrength = 0
+    private var uStabShift = 0; private var uRot = 0; private var uStabZoom = 0
+    private var aPosition = 0
 
     private var oesTex = 0
     private var inputTexture: SurfaceTexture? = null
@@ -84,6 +76,23 @@ class CinematicProcessor : SurfaceProcessor {
     private val texMatrix = FloatArray(16)
     private val outMatrix = FloatArray(16)
     private var released = false
+
+    // ---- analisis subjek (mask) ----
+    private var maskTex = 0
+    private var fbo = 0
+    private var fboTex = 0
+    private var anW = 0
+    private var anH = 0
+    private var frameNo = 0
+    private var readBuf: ByteBuffer? = null
+    private var maskBytes: ByteBuffer? = null
+    private var cr = FloatArray(0)
+    private var vis = BooleanArray(0)
+    private var queue = IntArray(0)
+    private var m1 = FloatArray(0)
+    private var m2 = FloatArray(0)
+    private var prev = FloatArray(0)
+    private var prevValid = false
 
     override fun onInputSurface(request: SurfaceRequest) {
         if (released) { request.willNotProvideSurface(); return }
@@ -145,16 +154,31 @@ class CinematicProcessor : SurfaceProcessor {
             st.updateTexImage()
             st.getTransformMatrix(texMatrix)
             val ts = st.timestamp
-            if (armed) { firstFrameTsNs = ts; armed = false }
 
+            val sb = stab
+            if (sb != null && stabZoom > 1.001f) {
+                val off = if (tsRealtime) 0L else SystemClock.elapsedRealtimeNanos() - System.nanoTime()
+                sb.lookup(ts + off, stabVals)
+            } else {
+                stabVals[0] = 0f; stabVals[1] = 0f; stabVals[2] = 0f
+            }
+            val cin = cinematic
+
+            var first = true
             val snapshot = outputs.entries.toList()
             for ((output, es) in snapshot) {
                 EGL14.eglMakeCurrent(eglDisplay, es, es, eglContext)
                 output.updateTransformMatrix(outMatrix, texMatrix)
                 val w = output.size.width
                 val h = output.size.height
-                val isPreview = (output.targets and CameraEffect.PREVIEW) != 0
-                draw(w, h, isPreview)
+                if (first && cin) {
+                    if (frameNo++ % 3 == 0) analyze(w, h)
+                }
+                first = false
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                GLES20.glViewport(0, 0, w, h)
+                setup(w.toFloat() / h.toFloat(), cin, true)
+                drawQuad()
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, es, ts)
                 EGL14.eglSwapBuffers(eglDisplay, es)
             }
@@ -164,28 +188,32 @@ class CinematicProcessor : SurfaceProcessor {
         }
     }
 
-    private fun draw(w: Int, h: Int, isPreview: Boolean) {
-        GLES20.glViewport(0, 0, w, h)
+    private fun setup(aspect: Float, cin: Boolean, stabOn: Boolean) {
         GLES20.glUseProgram(program)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex)
         GLES20.glUniform1i(uTex, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex)
+        GLES20.glUniform1i(uMask, 1)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glUniformMatrix4fv(uTexMatrix, 1, false, outMatrix, 0)
-        GLES20.glUniform1f(uAspect, w.toFloat() / h.toFloat())
-        GLES20.glUniform1f(uCinematic, if (cinematic) 1f else 0f)
-        GLES20.glUniform2f(uFocus, focusX, focusY)
-        GLES20.glUniform1f(uFocusRadius, focusRadius)
+        GLES20.glUniform1f(uAspect, aspect)
+        GLES20.glUniform1f(uCinematic, if (cin) 1f else 0f)
         GLES20.glUniform1f(uStrength, strength)
-        GLES20.glUniform1f(uIsPreview, if (isPreview) 1f else 0f)
+        if (stabOn) {
+            val roll = stabVals[2]
+            GLES20.glUniform2f(uStabShift, stabVals[0] * 0.5f, stabVals[1] * 0.5f)
+            GLES20.glUniform2f(uRot, cos(roll), sin(roll))
+            GLES20.glUniform1f(uStabZoom, stabZoom)
+        } else {
+            GLES20.glUniform2f(uStabShift, 0f, 0f)
+            GLES20.glUniform2f(uRot, 1f, 0f)
+            GLES20.glUniform1f(uStabZoom, 1f)
+        }
+    }
 
-        val g = glass
-        val count = if (isPreview) g.size / 4 else 0
-        val padded = FloatArray(MAX_GLASS * 4)
-        System.arraycopy(g, 0, padded, 0, minOf(g.size, padded.size))
-        GLES20.glUniform1i(uGlassCount, count)
-        GLES20.glUniform4fv(uGlass, MAX_GLASS, padded, 0)
-        GLES20.glUniform1f(uGlassRad, glassRad)
-
+    private fun drawQuad() {
         val vb = vertexBuf!!
         vb.position(0)
         GLES20.glEnableVertexAttribArray(aPosition)
@@ -193,6 +221,163 @@ class CinematicProcessor : SurfaceProcessor {
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES20.glDisableVertexAttribArray(aPosition)
     }
+
+    // ------------------------------------------------------------------ analisis subjek
+
+    private fun ensureAnalysis(aw: Int, ah: Int) {
+        if (anW == aw && anH == ah) return
+        if (fbo == 0) {
+            val a = IntArray(1)
+            GLES20.glGenFramebuffers(1, a, 0); fbo = a[0]
+            GLES20.glGenTextures(1, a, 0); fboTex = a[0]
+        }
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTex)
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, aw, ah, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, fboTex, 0)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+
+        val n = aw * ah
+        readBuf = ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder())
+        maskBytes = ByteBuffer.allocateDirect(n).order(ByteOrder.nativeOrder())
+        cr = FloatArray(n * 3)
+        vis = BooleanArray(n)
+        queue = IntArray(n)
+        m1 = FloatArray(n)
+        m2 = FloatArray(n)
+        prev = FloatArray(n)
+        prevValid = false
+        anW = aw
+        anH = ah
+    }
+
+    private fun analyze(outW: Int, outH: Int) {
+        val aw = 40
+        val ah = (aw * outH.toFloat() / outW.toFloat()).roundToInt().coerceIn(40, 120)
+        ensureAnalysis(aw, ah)
+
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+        GLES20.glViewport(0, 0, aw, ah)
+        setup(outW.toFloat() / outH.toFloat(), false, false)
+        drawQuad()
+        val rb = readBuf ?: return
+        rb.position(0)
+        GLES20.glReadPixels(0, 0, aw, ah, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, rb)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+
+        computeMask(aw, ah)
+
+        val mb = maskBytes ?: return
+        mb.position(0)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex)
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, aw, ah, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, mb)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+    }
+
+    /**
+     * Cari area benda di sekitar titik fokus: region-growing berdasarkan kemiripan warna
+     * dan batas tepi pada gambar kecil. Jika hasilnya tidak masuk akal, pakai lingkaran di titik fokus.
+     */
+    private fun computeMask(aw: Int, ah: Int) {
+        val n = aw * ah
+        val buf = readBuf ?: return
+        for (i in 0 until n) {
+            cr[i * 3] = (buf.get(i * 4).toInt() and 0xFF) / 255f
+            cr[i * 3 + 1] = (buf.get(i * 4 + 1).toInt() and 0xFF) / 255f
+            cr[i * 3 + 2] = (buf.get(i * 4 + 2).toInt() and 0xFF) / 255f
+        }
+        val fx = focusX
+        val fy = focusY
+        val sxg = (fx * (aw - 1)).roundToInt().coerceIn(0, aw - 1)
+        val syg = (fy * (ah - 1)).roundToInt().coerceIn(0, ah - 1)
+
+        var sr = 0f; var sg = 0f; var sb = 0f; var c = 0
+        for (dy in -1..1) for (dx in -1..1) {
+            val x = sxg + dx
+            val y = syg + dy
+            if (x in 0 until aw && y in 0 until ah) {
+                val idx = (y * aw + x) * 3
+                sr += cr[idx]; sg += cr[idx + 1]; sb += cr[idx + 2]; c++
+            }
+        }
+        sr /= c; sg /= c; sb /= c
+
+        vis.fill(false)
+        var head = 0
+        var tail = 0
+        val s0 = syg * aw + sxg
+        queue[tail++] = s0
+        vis[s0] = true
+        val dxs = intArrayOf(1, -1, 0, 0)
+        val dys = intArrayOf(0, 0, 1, -1)
+        while (head < tail) {
+            val p = queue[head++]
+            val px = p % aw
+            val py = p / aw
+            val pr = cr[p * 3]; val pg = cr[p * 3 + 1]; val pb = cr[p * 3 + 2]
+            for (k in 0..3) {
+                val nx = px + dxs[k]
+                val ny = py + dys[k]
+                if (nx < 0 || ny < 0 || nx >= aw || ny >= ah) continue
+                val q = ny * aw + nx
+                if (vis[q]) continue
+                val qr = cr[q * 3]; val qg = cr[q * 3 + 1]; val qb = cr[q * 3 + 2]
+                val ds = (qr - sr) * (qr - sr) + (qg - sg) * (qg - sg) + (qb - sb) * (qb - sb)
+                val dn = (qr - pr) * (qr - pr) + (qg - pg) * (qg - pg) + (qb - pb) * (qb - pb)
+                if (ds < 0.07f && dn < 0.0081f) {
+                    vis[q] = true
+                    queue[tail++] = q
+                }
+            }
+        }
+        val region = tail >= 8 && tail <= (n * 0.55f).toInt()
+        val aspect = aw.toFloat() / ah.toFloat()
+        val rDisc = if (region) 0.05f else focusRadius
+        for (y in 0 until ah) {
+            for (x in 0 until aw) {
+                val i = y * aw + x
+                var v = if (region && vis[i]) 1f else 0f
+                val ddx = (x / (aw - 1f) - fx) * aspect
+                val ddy = y / (ah - 1f) - fy
+                if (sqrt(ddx * ddx + ddy * ddy) < rDisc) v = 1f
+                m1[i] = v
+            }
+        }
+        // lebarkan 1 sel supaya tepi benda ikut tajam
+        for (y in 0 until ah) for (x in 0 until aw) {
+            var mx = 0f
+            for (dy in -1..1) for (dx in -1..1) {
+                val xx = x + dx; val yy = y + dy
+                if (xx in 0 until aw && yy in 0 until ah) mx = max(mx, m1[yy * aw + xx])
+            }
+            m2[y * aw + x] = mx
+        }
+        // haluskan 3x3
+        for (y in 0 until ah) for (x in 0 until aw) {
+            var s = 0f; var cnt = 0
+            for (dy in -1..1) for (dx in -1..1) {
+                val xx = x + dx; val yy = y + dy
+                if (xx in 0 until aw && yy in 0 until ah) { s += m2[yy * aw + xx]; cnt++ }
+            }
+            m1[y * aw + x] = s / cnt
+        }
+        val mb = maskBytes ?: return
+        for (i in 0 until n) {
+            var v = m1[i]
+            if (prevValid) v = prev[i] * 0.5f + v * 0.5f
+            prev[i] = v
+            mb.put(i, (v.coerceIn(0f, 1f) * 255f).roundToInt().toByte())
+        }
+        prevValid = true
+    }
+
+    // ------------------------------------------------------------------ GL setup
 
     private fun ensureGl() {
         if (eglContext != EGL14.EGL_NO_CONTEXT) return
@@ -223,20 +408,34 @@ class CinematicProcessor : SurfaceProcessor {
         program = buildProgram(VERTEX, FRAGMENT)
         aPosition = GLES20.glGetAttribLocation(program, "aPosition")
         uTex = GLES20.glGetUniformLocation(program, "uTex")
+        uMask = GLES20.glGetUniformLocation(program, "uMask")
         uTexMatrix = GLES20.glGetUniformLocation(program, "uTexMatrix")
         uAspect = GLES20.glGetUniformLocation(program, "uAspect")
         uCinematic = GLES20.glGetUniformLocation(program, "uCinematic")
-        uFocus = GLES20.glGetUniformLocation(program, "uFocus")
-        uFocusRadius = GLES20.glGetUniformLocation(program, "uFocusRadius")
         uStrength = GLES20.glGetUniformLocation(program, "uStrength")
-        uIsPreview = GLES20.glGetUniformLocation(program, "uIsPreview")
-        uGlassCount = GLES20.glGetUniformLocation(program, "uGlassCount")
-        uGlass = GLES20.glGetUniformLocation(program, "uGlass")
-        uGlassRad = GLES20.glGetUniformLocation(program, "uGlassRad")
+        uStabShift = GLES20.glGetUniformLocation(program, "uStabShift")
+        uRot = GLES20.glGetUniformLocation(program, "uRot")
+        uStabZoom = GLES20.glGetUniformLocation(program, "uStabZoom")
 
         val quad = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
         vertexBuf = ByteBuffer.allocateDirect(quad.size * 4).order(ByteOrder.nativeOrder())
             .asFloatBuffer().also { it.put(quad); it.position(0) }
+
+        // tekstur mask awal 1x1 (putih = semua tajam)
+        val mt = IntArray(1)
+        GLES20.glGenTextures(1, mt, 0)
+        maskTex = mt[0]
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+        val one = ByteBuffer.allocateDirect(1).order(ByteOrder.nativeOrder())
+        one.put(0, 255.toByte())
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, 1, 1, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, one)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
     }
 
     private fun buildProgram(vs: String, fs: String): Int {
@@ -300,30 +499,28 @@ class CinematicProcessor : SurfaceProcessor {
             precision highp float;
             varying vec2 vUv;
             uniform samplerExternalOES uTex;
+            uniform sampler2D uMask;
             uniform mat4 uTexMatrix;
             uniform float uAspect;
             uniform float uCinematic;
-            uniform vec2 uFocus;
-            uniform float uFocusRadius;
             uniform float uStrength;
-            uniform float uIsPreview;
-            uniform int uGlassCount;
-            uniform vec4 uGlass[3];
-            uniform float uGlassRad;
+            uniform vec2 uStabShift;
+            uniform vec2 uRot;
+            uniform float uStabZoom;
 
             vec3 samp(vec2 uv) {
                 vec2 t = (uTexMatrix * vec4(clamp(uv, 0.0, 1.0), 0.0, 1.0)).xy;
                 return texture2D(uTex, t).rgb;
             }
 
-            // Blur piringan (spiral) + bobot ekstra untuk area terang => efek bokeh
-            vec3 blurDisc(vec2 uv, float r, float rot) {
+            // Blur piringan (spiral) + bobot ekstra area terang => bokeh
+            vec3 blurDisc(vec2 uv, float r) {
                 vec3 sum = vec3(0.0);
                 float ws = 0.0;
                 for (int i = 0; i < 16; i++) {
                     float fi = float(i) + 0.5;
                     float rr = sqrt(fi / 16.0);
-                    float a = fi * 2.39996323 + rot;
+                    float a = fi * 2.39996323;
                     vec2 o = vec2(cos(a) / uAspect, sin(a)) * rr * r;
                     vec3 c = samp(uv + o);
                     float l = dot(c, vec3(0.299, 0.587, 0.114));
@@ -334,52 +531,24 @@ class CinematicProcessor : SurfaceProcessor {
                 return sum / ws;
             }
 
-            // Jarak bertanda ke kotak rounded (uv, dikoreksi aspek)
-            float sdBox(vec2 uv, vec4 r, float rad) {
-                vec2 c = (r.xy + r.zw) * 0.5;
-                vec2 h = (r.zw - r.xy) * 0.5;
-                vec2 s = vec2(uAspect, 1.0);
-                vec2 q = abs((uv - c) * s) - h * s + vec2(rad);
-                return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;
-            }
-
-            float noise(vec2 p) {
-                return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
-            }
-
             void main() {
-                vec3 col;
+                // stabilizer: geser + putar balik + zoom (crop)
+                vec2 p = vUv - 0.5 - uStabShift;
+                p.x *= uAspect;
+                p = vec2(uRot.x * p.x + uRot.y * p.y, -uRot.y * p.x + uRot.x * p.y);
+                p.x /= uAspect;
+                vec2 uv0 = p / uStabZoom + 0.5;
+
                 float r = 0.0;
                 if (uCinematic > 0.5) {
-                    float dist = length((vUv - uFocus) * vec2(uAspect, 1.0));
-                    float coc = smoothstep(uFocusRadius, uFocusRadius + 0.30, dist);
-                    r = coc * uStrength * 0.022;
+                    float m = texture2D(uMask, uv0).r;
+                    r = (1.0 - m) * uStrength * 0.03;
                 }
-                if (r < 0.0006) {
-                    col = samp(vUv);
+                vec3 col;
+                if (r < 0.0008) {
+                    col = samp(uv0);
                 } else {
-                    col = blurDisc(vUv, r, 0.0);
-                }
-
-                if (uIsPreview > 0.5) {
-                    for (int i = 0; i < 3; i++) {
-                        if (i < uGlassCount) {
-                            float d = sdBox(vUv, uGlass[i], uGlassRad);
-                            if (d < 0.0) {
-                                vec2 e = vec2(0.003, 0.0);
-                                vec2 n = vec2(
-                                    sdBox(vUv + e.xy, uGlass[i], uGlassRad) - sdBox(vUv - e.xy, uGlass[i], uGlassRad),
-                                    sdBox(vUv + e.yx, uGlass[i], uGlassRad) - sdBox(vUv - e.yx, uGlass[i], uGlassRad));
-                                n = n / (length(n) + 0.00001);
-                                float rim = smoothstep(-0.04, 0.0, d);
-                                vec2 uv2 = vUv - n * rim * 0.022;
-                                vec3 b = blurDisc(uv2, 0.028, noise(gl_FragCoord.xy) * 6.2831853);
-                                b = mix(b, vec3(1.0), 0.10);
-                                b += rim * 0.07;
-                                col = b;
-                            }
-                        }
-                    }
+                    col = blurDisc(uv0, r);
                 }
                 gl_FragColor = vec4(col, 1.0);
             }

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- cincin luar lensa -->
+    <path
+        android:fillColor="#E5E5EA"
+        android:pathData="M54,54m-27,0a27,27 0,1 1,54 0a27,27 0,1 1,-54 0" />
+    <path
+        android:fillColor="#1C1C1E"
+        android:pathData="M54,54m-23.5,0a23.5,23.5 0,1 1,47 0a23.5,23.5 0,1 1,-47 0" />
+    <path
+        android:fillColor="#2B2B63"
+        android:pathData="M54,54m-17.5,0a17.5,17.5 0,1 1,35 0a17.5,17.5 0,1 1,-35 0" />
+    <path
+        android:fillColor="#1D3F9E"
+        android:pathData="M54,54m-11.5,0a11.5,11.5 0,1 1,23 0a11.5,11.5 0,1 1,-23 0" />
+    <path
+        android:fillColor="#0B1B52"
+        android:pathData="M54,54m-6,0a6,6 0,1 1,12 0a6,6 0,1 1,-12 0" />
+    <!-- kilau -->
+    <path
+        android:fillColor="#BFFFFFFF"
+        android:pathData="M47.5,47.5m-3.2,0a3.2,3.2 0,1 1,6.4 0a3.2,3.2 0,1 1,-6.4 0" />
+    <!-- titik flash -->
+    <path
+        android:fillColor="#FFD60A"
+        android:pathData="M76,33m-3,0a3,3 0,1 1,6 0a3,3 0,1 1,-6 0" />
+</vector>

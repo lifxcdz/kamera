@@ -6,7 +6,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
-import android.os.SystemClock
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.view.Surface
 import android.view.animation.DecelerateInterpolator
@@ -17,8 +18,8 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraEffect
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
-import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.ViewPort
@@ -40,8 +41,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
-import com.kameraios.media.MediaRepo
-import com.kameraios.stab.GyroRecorder
+import com.kameraios.stab.LiveStabilizer
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -49,17 +50,26 @@ import java.util.concurrent.TimeUnit
 
 enum class StabMode(val label: String) {
     OFF("Mati"),
-    AUTO("Auto"),   // stabilizer hardware (EIS/preview stabilization) langsung di kamera
-    PRO("Pro"),     // tanpa EIS, gyro direkam -> bisa distabilkan ulang di Galeri (lebih halus)
+    AUTO("Auto"),   // stabilizer bawaan HP; jika tidak ada, otomatis pakai stabilizer gyro
+    PRO("Pro"),     // stabilizer gyro live (kuat), masuk ke preview & video
 }
 
-enum class CaptureMode { PHOTO, VIDEO }
+enum class CaptureMode { VIDEO, PHOTO, AI }
+
+enum class FlashMode(val label: String) { OFF("Mati"), AUTO("Auto"), ON("Nyala") }
+
+enum class VideoQ(val label: String, val quality: Quality) {
+    HD("HD", Quality.HD),
+    FHD("FHD", Quality.FHD),
+    UHD("4K", Quality.UHD),
+}
 
 class CameraController(private val context: Context) {
 
     val processor = CinematicProcessor()
-    private val gyro = GyroRecorder(context)
+    private val liveStab = LiveStabilizer(context)
     private val mainExecutor = ContextCompat.getMainExecutor(context)
+    private val handler = Handler(Looper.getMainLooper())
 
     private var provider: ProcessCameraProvider? = null
     private var camera: Camera? = null
@@ -67,21 +77,20 @@ class CameraController(private val context: Context) {
     private var previewView: PreviewView? = null
     private var imageCapture: ImageCapture? = null
     private var videoCapture: VideoCapture<Recorder>? = null
+    private var liveVideo: VideoCapture<Recorder>? = null
     private var rec: Recording? = null
+    private var liveRec: Recording? = null
 
     private var tanHalfH = 0.55f
     private var tanHalfV = 0.75f
     private var tsRealtime = true
-    private var recStab = StabMode.OFF
-    private var recName = ""
-    private var recZoom = 1f
 
-    // Ukuran area preview di layar (px) -> rasio capture mengikuti layar tiap HP
+    // Ukuran area preview di layar (px) -> rasio rekaman mengikuti layar tiap HP
     private var viewW = 9
     private var viewH = 16
 
     // ---- state untuk UI ----
-    var mode by mutableStateOf(CaptureMode.VIDEO); private set
+    var mode by mutableStateOf(CaptureMode.PHOTO); private set
     var stab by mutableStateOf(StabMode.PRO); private set
     var cinematic by mutableStateOf(false); private set
     var blur by mutableFloatStateOf(0.7f); private set
@@ -98,13 +107,26 @@ class CameraController(private val context: Context) {
     var mediaVersion by mutableIntStateOf(0); private set
     var autoStabSupported by mutableStateOf(true); private set
 
+    var flash by mutableStateOf(FlashMode.OFF); private set
+    var hasFlash by mutableStateOf(false); private set
+    var live by mutableStateOf(false); private set
+    var grid by mutableStateOf(false); private set
+    var timer by mutableIntStateOf(0); private set
+    var countdown by mutableIntStateOf(0); private set
+    var videoQ by mutableStateOf(VideoQ.FHD); private set
+    var evIndex by mutableIntStateOf(0); private set
+    var evMin by mutableIntStateOf(0); private set
+    var evMax by mutableIntStateOf(0); private set
+    var evStep by mutableFloatStateOf(1f); private set
+    var busy by mutableStateOf<String?>(null); private set
+
     // ------------------------------------------------------------------ bind
 
     fun setViewSize(w: Int, h: Int) {
         if (w > 0 && h > 0) { viewW = w; viewH = h }
     }
 
-    /** Dipanggil saat ukuran preview video berubah (mis. beda HP / rotasi) -> rasio rekam ikut layar. */
+    /** Dipanggil saat ukuran layar berubah -> rasio rekam video ikut layar. */
     fun updateViewSize(w: Int, h: Int) {
         if (w <= 0 || h <= 0 || (w == viewW && h == viewH)) return
         viewW = w; viewH = h
@@ -122,6 +144,7 @@ class CameraController(private val context: Context) {
     }
 
     fun unbind() {
+        liveStab.stop()
         provider?.unbindAll()
         camera = null
     }
@@ -144,14 +167,15 @@ class CameraController(private val context: Context) {
             message = "Kamera tidak ditemukan"
             return
         }
+        hasFlash = try { info.hasFlashUnit() } catch (_: Throwable) { false }
+        if (!hasFlash) flash = FlashMode.OFF
 
-        // Info lensa untuk stabilizer galeri (FOV) + sumber jam kamera
+        // Info lensa untuk stabilizer (FOV) + sumber jam kamera
         try {
             val c2 = Camera2CameraInfo.from(info)
             val focal = c2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
             val size = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
             if (focal != null && size != null && focal > 0f) {
-                // Video 9:16 dipotong dari sensor 4:3: sumbu vertikal (portrait) = sisi panjang sensor
                 tanHalfV = size.width / (2f * focal)
                 tanHalfH = tanHalfV * viewW.toFloat() / viewH.toFloat()
             }
@@ -160,15 +184,16 @@ class CameraController(private val context: Context) {
         } catch (_: Exception) {
         }
 
+        val video = mode == CaptureMode.VIDEO
         val previewB = Preview.Builder()
         val useCases = UseCaseGroup.Builder()
-        val targets: Int
+        var effectTargets = 0
+        var hwStab = false
 
-        if (mode == CaptureMode.VIDEO) {
+        if (video) {
+            val q = videoQ.quality
             val recorder = Recorder.Builder()
-                .setQualitySelector(
-                    QualitySelector.from(Quality.FHD, FallbackStrategy.lowerQualityOrHigherThan(Quality.FHD)),
-                )
+                .setQualitySelector(QualitySelector.from(q, FallbackStrategy.lowerQualityOrHigherThan(q)))
                 .build()
             val vcB = VideoCapture.Builder(recorder)
 
@@ -177,9 +202,10 @@ class CameraController(private val context: Context) {
                 val vidOk = Recorder.getVideoCapabilities(info).isStabilizationSupported
                 val preOk = Preview.getPreviewCapabilities(info).isStabilizationSupported
                 autoOk = vidOk || preOk
-                if (stab == StabMode.AUTO) {
+                if (stab == StabMode.AUTO && autoOk) {
                     if (vidOk) vcB.setVideoStabilizationEnabled(true)
                     if (preOk) previewB.setPreviewStabilizationEnabled(true)
+                    hwStab = true
                 }
             } catch (_: Throwable) {
             }
@@ -188,21 +214,57 @@ class CameraController(private val context: Context) {
             val vc = vcB.build()
             videoCapture = vc
             imageCapture = null
+            liveVideo = null
             val preview = previewB.build().also { it.setSurfaceProvider(view.surfaceProvider) }
             useCases.addUseCase(preview).addUseCase(vc)
             useCases.setViewPort(ViewPort.Builder(Rational(viewW, viewH), Surface.ROTATION_0).build())
-            targets = CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE
+            effectTargets = CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE
         } else {
-            val ic = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).build()
+            val withLive = mode == CaptureMode.PHOTO && live
+            val ic = ImageCapture.Builder()
+                .setCaptureMode(
+                    if (withLive) ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+                    else ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY,
+                )
+                .setFlashMode(flashToCx())
+                .build()
             imageCapture = ic
             videoCapture = null
             val preview = previewB.build().also { it.setSurfaceProvider(view.surfaceProvider) }
             useCases.addUseCase(preview).addUseCase(ic)
+            if (withLive) {
+                val rq = Quality.HD
+                val recorder = Recorder.Builder()
+                    .setQualitySelector(QualitySelector.from(rq, FallbackStrategy.lowerQualityOrHigherThan(rq)))
+                    .build()
+                val lv = VideoCapture.withOutput(recorder)
+                liveVideo = lv
+                useCases.addUseCase(lv)
+            } else {
+                liveVideo = null
+            }
             useCases.setViewPort(ViewPort.Builder(Rational(3, 4), Surface.ROTATION_0).build())
-            targets = 0
         }
         // Mode foto: preview langsung dari kamera (tanpa jalur GPU) supaya ringan
-        if (targets != 0) useCases.addEffect(CinematicEffect(processor, targets))
+        if (effectTargets != 0) useCases.addEffect(CinematicEffect(processor, effectTargets))
+
+        // Stabilizer gyro live (pengganti stabilizer bawaan bila tidak didukung)
+        val liveOn = video && stab != StabMode.OFF && !hwStab && liveStab.available
+        liveStab.configure(
+            tanHalfH, tanHalfV, !backLens,
+            tauSec = if (stab == StabMode.PRO) 0.45f else 0.25f,
+            cropZoom = 0.12f,
+        )
+        processor.stab = if (liveOn) liveStab else null
+        processor.stabZoom = if (liveOn) 1.12f else 1f
+        processor.tsRealtime = tsRealtime
+        if (liveOn) liveStab.start() else liveStab.stop()
+        if (video && stab == StabMode.AUTO && !autoStabSupported && liveStab.available) {
+            message = "Stabil bawaan HP tidak ada, memakai stabil gyro"
+        }
+        if (video && stab != StabMode.OFF && !liveStab.available && !hwStab) {
+            message = "HP ini tidak punya gyroscope, stabil tidak tersedia"
+        }
 
         try {
             val cam = p.bindToLifecycle(o, selector, useCases.build())
@@ -213,25 +275,37 @@ class CameraController(private val context: Context) {
                 maxZoom = zs.maxZoomRatio
                 zoom = zs.zoomRatio
             }
+            val es = cam.cameraInfo.exposureState
+            if (es.isExposureCompensationSupported) {
+                evMin = es.exposureCompensationRange.lower
+                evMax = es.exposureCompensationRange.upper
+                evStep = es.exposureCompensationStep.toFloat()
+                evIndex = evIndex.coerceIn(evMin, evMax)
+                cam.cameraControl.setExposureCompensationIndex(evIndex)
+            } else {
+                evMin = 0; evMax = 0; evIndex = 0
+            }
+            if (hasFlash) cam.cameraControl.enableTorch(video && flash == FlashMode.ON)
         } catch (e: Exception) {
             message = "Gagal membuka kamera: ${e.message}"
         }
-        processor.cinematic = cinematic && mode == CaptureMode.VIDEO
+        processor.cinematic = cinematic && video
         processor.strength = blur
     }
 
     // ------------------------------------------------------------------ pengaturan
 
     fun changeMode(m: CaptureMode) {
-        if (isRecording || m == mode) return
+        if (isRecording || busy != null || m == mode) return
         mode = m
+        if (m == CaptureMode.VIDEO && flash == FlashMode.AUTO) flash = FlashMode.OFF
         rebind()
     }
 
     fun changeStab(s: StabMode) {
         if (isRecording || s == stab) return
         stab = s
-        rebind()
+        if (mode == CaptureMode.VIDEO) rebind()
     }
 
     fun cycleStab() {
@@ -247,6 +321,7 @@ class CameraController(private val context: Context) {
     fun toggleCinematic() {
         cinematic = !cinematic
         processor.cinematic = cinematic && mode == CaptureMode.VIDEO
+        if (cinematic) message = "Ketuk benda untuk memilih fokus, latarnya jadi blur"
     }
 
     fun changeBlur(v: Float) {
@@ -255,7 +330,7 @@ class CameraController(private val context: Context) {
     }
 
     fun flip() {
-        if (isRecording) return
+        if (isRecording || busy != null) return
         backLens = !backLens
         rebind()
     }
@@ -263,6 +338,61 @@ class CameraController(private val context: Context) {
     fun applyZoom(r: Float) {
         camera?.cameraControl?.setZoomRatio(r.coerceIn(minZoom, maxZoom))
     }
+
+    fun pinchZoom(scale: Float) {
+        applyZoom(zoom * scale)
+    }
+
+    private fun flashToCx(): Int {
+        if (!hasFlash) return ImageCapture.FLASH_MODE_OFF
+        return when (flash) {
+            FlashMode.OFF -> ImageCapture.FLASH_MODE_OFF
+            FlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
+            FlashMode.ON -> ImageCapture.FLASH_MODE_ON
+        }
+    }
+
+    fun cycleFlash() {
+        if (!hasFlash) {
+            message = if (backLens) "Flash tidak tersedia" else "Kamera depan tidak punya flash"
+            return
+        }
+        flash = if (mode == CaptureMode.VIDEO) {
+            if (flash == FlashMode.ON) FlashMode.OFF else FlashMode.ON
+        } else {
+            when (flash) {
+                FlashMode.OFF -> FlashMode.AUTO
+                FlashMode.AUTO -> FlashMode.ON
+                FlashMode.ON -> FlashMode.OFF
+            }
+        }
+        imageCapture?.flashMode = flashToCx()
+        camera?.cameraControl?.enableTorch(mode == CaptureMode.VIDEO && flash == FlashMode.ON)
+    }
+
+    fun toggleLive() {
+        if (isRecording || busy != null) return
+        live = !live
+        message = if (live) "Live aktif: klip 2,5 detik direkam setelah foto" else null
+        if (mode == CaptureMode.PHOTO) rebind()
+    }
+
+    fun toggleGrid() { grid = !grid }
+
+    fun setTimer(v: Int) { timer = v }
+
+    fun setVideoQ(q: VideoQ) {
+        if (isRecording || q == videoQ) return
+        videoQ = q
+        if (mode == CaptureMode.VIDEO) rebind()
+    }
+
+    fun setEv(index: Int) {
+        evIndex = index.coerceIn(evMin, evMax)
+        camera?.cameraControl?.setExposureCompensationIndex(evIndex)
+    }
+
+    // ------------------------------------------------------------------ fokus
 
     fun tapFocus(x: Float, y: Float, w: Float, h: Float) {
         val view = previewView ?: return
@@ -296,11 +426,57 @@ class CameraController(private val context: Context) {
         }
     }
 
+    // ------------------------------------------------------------------ tombol rana + timer
+
+    private var pendingAction: (() -> Unit)? = null
+    private val tick = object : Runnable {
+        override fun run() {
+            countdown -= 1
+            if (countdown <= 0) {
+                countdown = 0
+                val a = pendingAction
+                pendingAction = null
+                a?.invoke()
+            } else {
+                handler.postDelayed(this, 1000)
+            }
+        }
+    }
+
+    fun onShutter() {
+        if (busy != null) return
+        if (countdown > 0) {
+            handler.removeCallbacks(tick)
+            countdown = 0
+            pendingAction = null
+            return
+        }
+        if (mode == CaptureMode.VIDEO && isRecording) {
+            toggleRecord()
+            return
+        }
+        val action: () -> Unit = { if (mode == CaptureMode.VIDEO) toggleRecord() else takePhoto() }
+        if (timer <= 0) {
+            action()
+        } else {
+            countdown = timer
+            pendingAction = action
+            handler.postDelayed(tick, 1000)
+        }
+    }
+
     // ------------------------------------------------------------------ foto
 
-    fun takePhoto() {
+    private fun takePhoto() {
         val ic = imageCapture ?: return
-        val name = "IMG_" + stamp()
+        val stampStr = stamp()
+        if (mode == CaptureMode.AI) {
+            takeAi(ic, stampStr)
+            return
+        }
+        val name = "IMG_$stampStr"
+        if (live && liveVideo != null) startLiveClip(name)
+
         val cv = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
@@ -320,17 +496,74 @@ class CameraController(private val context: Context) {
         })
     }
 
+    /** Mode AI: ambil foto -> tingkatkan kualitas (HD, HDR, tajam) -> simpan. */
+    private fun takeAi(ic: ImageCapture, stampStr: String) {
+        val tmp = File(context.cacheDir, "ai_in_${System.currentTimeMillis()}.jpg")
+        busy = "Mengambil foto…"
+        ic.takePicture(
+            ImageCapture.OutputFileOptions.Builder(tmp).build(),
+            mainExecutor,
+            object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                    busy = "Memproses AI…"
+                    Thread {
+                        var ok = false
+                        try {
+                            ok = AiEnhancer.processAndSave(context, tmp, "IMG_${stampStr}_AI")
+                        } catch (_: Throwable) {
+                        }
+                        tmp.delete()
+                        mainExecutor.execute {
+                            busy = null
+                            if (ok) mediaVersion++ else message = "Gagal memproses foto AI"
+                        }
+                    }.start()
+                }
+
+                override fun onError(e: ImageCaptureException) {
+                    busy = null
+                    message = "Gagal mengambil foto: ${e.message}"
+                }
+            },
+        )
+    }
+
+    /** Foto Live: klip singkat disimpan berdampingan dengan foto (nama berakhiran _LIVE). */
+    private fun startLiveClip(photoName: String) {
+        val vc = liveVideo ?: return
+        if (liveRec != null) return
+        val cv = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "${photoName}_LIVE")
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "Movies/KameraIOS")
+        }
+        val opts = MediaStoreOutputOptions.Builder(
+            context.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+        ).setContentValues(cv).build()
+        var pending = vc.output.prepareRecording(context, opts)
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pending = pending.withAudioEnabled()
+        }
+        liveRec = pending.start(mainExecutor) { ev ->
+            if (ev is VideoRecordEvent.Finalize) {
+                liveRec = null
+                if (!ev.hasError()) mediaVersion++
+            }
+        }
+        handler.postDelayed({ liveRec?.stop() }, 2500)
+    }
+
     // ------------------------------------------------------------------ video
 
-    fun toggleRecord() {
+    private fun toggleRecord() {
         if (isRecording) {
             rec?.stop()
             return
         }
         val vc = videoCapture ?: return
-        recName = "VID_" + stamp()
-        recStab = stab
-        recZoom = zoom
+        val recName = "VID_" + stamp()
         val cv = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, recName)
             put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
@@ -351,10 +584,6 @@ class CameraController(private val context: Context) {
                 is VideoRecordEvent.Start -> {
                     isRecording = true
                     seconds = 0
-                    if (recStab == StabMode.PRO && gyro.available) {
-                        gyro.start()
-                        processor.armFirstFrame()
-                    }
                 }
 
                 is VideoRecordEvent.Status -> {
@@ -363,11 +592,9 @@ class CameraController(private val context: Context) {
 
                 is VideoRecordEvent.Finalize -> {
                     isRecording = false
-                    gyro.stop()
                     if (ev.hasError()) {
                         message = "Rekaman gagal (kode ${ev.error})"
                     } else {
-                        saveGyroSidecar()
                         mediaVersion++
                     }
                     rec = null
@@ -376,17 +603,6 @@ class CameraController(private val context: Context) {
                 else -> {}
             }
         }
-    }
-
-    private fun saveGyroSidecar() {
-        if (recStab != StabMode.PRO || !gyro.available) return
-        var t0 = processor.firstFrameTsNs
-        if (t0 <= 0L) return
-        if (!tsRealtime) t0 += SystemClock.elapsedRealtimeNanos() - System.nanoTime()
-        val z = recZoom.coerceAtLeast(0.1f)
-        val data = gyro.snapshot(t0, tanHalfH / z, tanHalfV / z)
-        val file = MediaRepo.sidecar(context, recName)
-        Thread { data.write(file) }.start()
     }
 
     private fun stamp(): String =
