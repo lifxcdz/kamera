@@ -244,7 +244,7 @@ class CameraController(private val context: Context) {
         rebind()
     }
 
-    fun setZoom(r: Float) {
+    fun applyZoom(r: Float) {
         camera?.cameraControl?.setZoomRatio(r.coerceIn(minZoom, maxZoom))
     }
 
