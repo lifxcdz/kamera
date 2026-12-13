@@ -159,10 +159,6 @@ fun CameraScreen(
                         style = Stroke(1.6.dp.toPx()),
                     )
                 }
-                if (ctl.cinematic && video) {
-                    val c = Offset(ctl.focusUiX * size.width, (1f - ctl.focusUiY) * size.height)
-                    drawCircle(Color.White.copy(alpha = 0.85f), 7.dp.toPx(), c, style = Stroke(1.6.dp.toPx()))
-                }
             }
 
             if (!video) {
