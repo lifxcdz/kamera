@@ -379,9 +379,9 @@ class CameraController(private val context: Context) {
 
     fun toggleGrid() { grid = !grid }
 
-    fun setTimer(v: Int) { timer = v }
+    fun chooseTimer(v: Int) { timer = v }
 
-    fun setVideoQ(q: VideoQ) {
+    fun chooseVideoQ(q: VideoQ) {
         if (isRecording || q == videoQ) return
         videoQ = q
         if (mode == CaptureMode.VIDEO) rebind()
