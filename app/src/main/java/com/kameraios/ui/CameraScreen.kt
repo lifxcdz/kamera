@@ -366,15 +366,15 @@ fun CameraScreen(
                 }
                 SettingRow("Timer") {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        GlassChip("Mati", ctl.timer == 0) { ctl.setTimer(0) }
-                        GlassChip("3d", ctl.timer == 3) { ctl.setTimer(3) }
-                        GlassChip("10d", ctl.timer == 10) { ctl.setTimer(10) }
+                        GlassChip("Mati", ctl.timer == 0) { ctl.chooseTimer(0) }
+                        GlassChip("3d", ctl.timer == 3) { ctl.chooseTimer(3) }
+                        GlassChip("10d", ctl.timer == 10) { ctl.chooseTimer(10) }
                     }
                 }
                 SettingRow("Kualitas video") {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         VideoQ.values().forEach { q ->
-                            GlassChip(q.label, ctl.videoQ == q) { ctl.setVideoQ(q) }
+                            GlassChip(q.label, ctl.videoQ == q) { ctl.chooseVideoQ(q) }
                         }
                     }
                 }
