@@ -271,7 +271,7 @@ fun CameraScreen(
                             GlassChip(
                                 label,
                                 selected = kotlin.math.abs(ctl.zoom - z) < 0.08f,
-                                onClick = { ctl.setZoom(z) },
+                                onClick = { ctl.applyZoom(z) },
                             )
                         }
                     }
