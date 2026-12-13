@@ -381,6 +381,9 @@ fun CameraScreen(
                         }
                     }
                 }
+                SettingRow("Balik arah stabil") {
+                    Switch(checked = ctl.invertStab, onCheckedChange = { ctl.toggleInvertStab() })
+                }
                 if (ctl.evMax > ctl.evMin) {
                     Column {
                         Row {

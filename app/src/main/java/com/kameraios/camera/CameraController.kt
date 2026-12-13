@@ -41,6 +41,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import com.kameraios.media.MediaRepo
+import com.kameraios.stab.GyroData
 import com.kameraios.stab.LiveStabilizer
 import java.io.File
 import java.text.SimpleDateFormat
@@ -119,6 +121,8 @@ class CameraController(private val context: Context) {
     var evMax by mutableIntStateOf(0); private set
     var evStep by mutableFloatStateOf(1f); private set
     var busy by mutableStateOf<String?>(null); private set
+    var invertStab by mutableStateOf(false); private set
+    private var busyToken = 0
 
     // ------------------------------------------------------------------ bind
 
@@ -248,17 +252,22 @@ class CameraController(private val context: Context) {
         // Mode foto: preview langsung dari kamera (tanpa jalur GPU) supaya ringan
         if (effectTargets != 0) useCases.addEffect(CinematicEffect(processor, effectTargets))
 
-        // Stabilizer gyro live (pengganti stabilizer bawaan bila tidak didukung)
+        // Stabilizer gyro live (pengganti stabilizer bawaan bila tidak didukung).
+        // Gyro juga direkam selama video supaya stabilizer di galeri bisa memperhalus lagi.
         val liveOn = video && stab != StabMode.OFF && !hwStab && liveStab.available
+        val strong = stab == StabMode.PRO
+        val crop = if (strong) 0.16f else 0.12f
         liveStab.configure(
             tanHalfH, tanHalfV, !backLens,
-            tauSec = if (stab == StabMode.PRO) 0.45f else 0.25f,
-            cropZoom = 0.12f,
+            tauSec = if (strong) 0.8f else 0.35f,
+            cropZoom = crop,
         )
+        liveStab.invert = invertStab
+        liveStab.applying = liveOn
         processor.stab = if (liveOn) liveStab else null
-        processor.stabZoom = if (liveOn) 1.12f else 1f
+        processor.stabZoom = if (liveOn) 1f + crop else 1f
         processor.tsRealtime = tsRealtime
-        if (liveOn) liveStab.start() else liveStab.stop()
+        if (video && liveStab.available) liveStab.start() else liveStab.stop()
         if (video && stab == StabMode.AUTO && !autoStabSupported && liveStab.available) {
             message = "Stabil bawaan HP tidak ada, memakai stabil gyro"
         }
@@ -378,6 +387,12 @@ class CameraController(private val context: Context) {
     }
 
     fun toggleGrid() { grid = !grid }
+
+    /** Jika koreksi stabil terasa terbalik di HP ini. */
+    fun toggleInvertStab() {
+        invertStab = !invertStab
+        liveStab.invert = invertStab
+    }
 
     fun chooseTimer(v: Int) { timer = v }
 
@@ -499,7 +514,14 @@ class CameraController(private val context: Context) {
     /** Mode AI: ambil foto -> tingkatkan kualitas (HD, HDR, tajam) -> simpan. */
     private fun takeAi(ic: ImageCapture, stampStr: String) {
         val tmp = File(context.cacheDir, "ai_in_${System.currentTimeMillis()}.jpg")
+        val token = ++busyToken
         busy = "Mengambil foto…"
+        handler.postDelayed({
+            if (busy != null && busyToken == token) {
+                busy = null
+                message = "Proses AI terlalu lama, dibatalkan"
+            }
+        }, 60000)
         ic.takePicture(
             ImageCapture.OutputFileOptions.Builder(tmp).build(),
             mainExecutor,
@@ -509,18 +531,23 @@ class CameraController(private val context: Context) {
                     Thread {
                         var ok = false
                         try {
-                            ok = AiEnhancer.processAndSave(context, tmp, "IMG_${stampStr}_AI")
+                            ok = AiEnhancer.processAndSave(context, tmp, "IMG_${stampStr}_AI") { st ->
+                                mainExecutor.execute { if (busyToken == token && busy != null) busy = st }
+                            }
                         } catch (_: Throwable) {
                         }
                         tmp.delete()
                         mainExecutor.execute {
-                            busy = null
-                            if (ok) mediaVersion++ else message = "Gagal memproses foto AI"
+                            if (busyToken == token) {
+                                busy = null
+                                if (ok) mediaVersion++ else message = "Gagal memproses foto AI"
+                            }
                         }
                     }.start()
                 }
 
                 override fun onError(e: ImageCaptureException) {
+                    busyToken++
                     busy = null
                     message = "Gagal mengambil foto: ${e.message}"
                 }
@@ -584,6 +611,9 @@ class CameraController(private val context: Context) {
                 is VideoRecordEvent.Start -> {
                     isRecording = true
                     seconds = 0
+                    processor.firstTsNs = 0L
+                    processor.armFirst = true
+                    liveStab.beginLog()
                 }
 
                 is VideoRecordEvent.Status -> {
@@ -592,9 +622,19 @@ class CameraController(private val context: Context) {
 
                 is VideoRecordEvent.Finalize -> {
                     isRecording = false
+                    val log = liveStab.endLog()
                     if (ev.hasError()) {
                         message = "Rekaman gagal (kode ${ev.error})"
                     } else {
+                        // sidecar gyro -> dipakai fitur Stabilkan video di galeri
+                        val t0 = processor.firstTsNs
+                        if (log != null && t0 > 0L) {
+                            try {
+                                GyroData(t0, tanHalfH, tanHalfV, log.t, log.x, log.y, log.z)
+                                    .write(MediaRepo.sidecar(context, recName))
+                            } catch (_: Exception) {
+                            }
+                        }
                         mediaVersion++
                     }
                     rec = null

@@ -207,7 +207,7 @@ fun ViewerScreen(
                 if (item.isVideo) {
                     if (stabilizer == null) {
                         Text(
-                            "Stabilizer sudah diterapkan saat merekam (mode Stabil di kamera).",
+                            "Stabilizer galeri tersedia untuk video yang direkam dengan versi kamera ini (butuh gyroscope).",
                             color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp,
                         )
                     } else {

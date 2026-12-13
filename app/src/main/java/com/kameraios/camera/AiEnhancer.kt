@@ -24,9 +24,16 @@ import kotlin.math.roundToInt
  */
 object AiEnhancer {
 
-    private const val MAX_PIXELS = 12_600_000L
+    private const val MAX_PIXELS = 13_000_000L
+    private const val WORK_PIXELS = 8_300_000L   // resolusi kerja maksimal (cukup HD, jauh lebih cepat)
 
-    fun processAndSave(context: Context, input: File, displayName: String): Boolean {
+    fun processAndSave(
+        context: Context,
+        input: File,
+        displayName: String,
+        onStage: (String) -> Unit = {},
+    ): Boolean {
+        onStage("Menyiapkan foto…")
         val orientation = try {
             ExifInterface(input.absolutePath)
                 .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
@@ -46,7 +53,14 @@ object AiEnhancer {
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         var bmp = BitmapFactory.decodeFile(input.absolutePath, opts) ?: return false
-        bmp = enhance(bmp)
+        val px0 = bmp.width.toLong() * bmp.height
+        if (px0 > WORK_PIXELS) {
+            val k = Math.sqrt(WORK_PIXELS.toDouble() / px0)
+            val nb = Bitmap.createScaledBitmap(bmp, (bmp.width * k).toInt(), (bmp.height * k).toInt(), true)
+            if (nb !== bmp) { bmp.recycle(); bmp = nb }
+        }
+        bmp = enhance(bmp, onStage)
+        onStage("Menyimpan…")
 
         val out = File(context.cacheDir, "ai_out.jpg")
         FileOutputStream(out).use { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
@@ -80,12 +94,12 @@ object AiEnhancer {
         }
     }
 
-    fun enhance(src: Bitmap): Bitmap {
+    fun enhance(src: Bitmap, onStage: (String) -> Unit = {}): Bitmap {
         var bmp = src
 
         // 1) upscale halus untuk foto beresolusi kecil
         val longSide = max(bmp.width, bmp.height)
-        if (longSide < 3600) {
+        if (longSide < 2600) {
             val sc = min(1.5f, 4800f / longSide)
             if (sc > 1.05f) {
                 val nb = Bitmap.createScaledBitmap(
@@ -105,6 +119,7 @@ object AiEnhancer {
         val px = IntArray(w * h)
         bmp.getPixels(px, 0, w, 0, 0, w, h)
 
+        onStage("Menganalisis cahaya…")
         // 2) peta luminansi lokal (1/8 resolusi) + histogram
         val sh = 3
         val f = 8
@@ -113,17 +128,21 @@ object AiEnhancer {
         val sum = FloatArray(lw * lh)
         val cnt = IntArray(lw * lh)
         val hist = IntArray(256)
-        for (y in 0 until h) {
-            val row = y * w
-            val lrow = (y shr sh) * lw
-            for (x in 0 until w) {
-                val c = px[row + x]
+        var y0 = 0
+        while (y0 < h) {
+            val row = y0 * w
+            val lrow = (y0 shr sh) * lw
+            var x0 = 0
+            while (x0 < w) {
+                val c = px[row + x0]
                 val l = (((c shr 16) and 255) * 77 + ((c shr 8) and 255) * 150 + (c and 255) * 29) shr 8
-                val li = lrow + (x shr sh)
+                val li = lrow + (x0 shr sh)
                 sum[li] += l.toFloat()
                 cnt[li]++
-                if ((x and 3) == 0 && (y and 3) == 0) hist[l]++
+                hist[l]++
+                x0 += 2
             }
+            y0 += 2
         }
         var base = FloatArray(lw * lh) { sum[it] / max(cnt[it], 1) / 255f }
         base = boxBlur(base, lw, lh, 2)
@@ -164,9 +183,11 @@ object AiEnhancer {
             tx[x] = (fx - i0).coerceIn(0f, 1f)
         }
 
+        onStage("Memperbaiki cahaya & warna…")
         // 3) tone mapping lokal + clarity + warna
         val lum = ByteArray(w * h)
-        for (y in 0 until h) {
+        parallelRows(h) { ya, yb ->
+        for (y in ya until yb) {
             val fy = (y + 0.5f) / f - 0.5f
             val j0 = floor(fy).toInt().coerceIn(0, lh - 1)
             val j1 = min(j0 + 1, lh - 1)
@@ -205,14 +226,17 @@ object AiEnhancer {
                 lum[row + x] = ((ri * 77 + gi * 150 + bi * 29) shr 8).toByte()
             }
         }
+        }
 
+        onStage("Menajamkan detail…")
         // 4) denoise di area datar + penajaman di tepi (coring)
         val coef = FloatArray(256) { dd ->
             val t = ((dd - 3f) / (14f - 3f)).coerceIn(0f, 1f)
             val fct = t * t * (3f - 2f * t)
             fct * 1.05f - 0.5f * (1f - fct)
         }
-        for (y in 1 until h - 1) {
+        parallelRows(h) { ya, yb ->
+        for (y in max(1, ya) until min(h - 1, yb)) {
             val row = y * w
             for (x in 1 until w - 1) {
                 val i = row + x
@@ -231,9 +255,25 @@ object AiEnhancer {
                 }
             }
         }
+        }
 
         bmp.setPixels(px, 0, w, 0, 0, w, h)
         return bmp
+    }
+
+    /** Bagi baris gambar ke beberapa thread (semua core CPU) supaya proses jauh lebih cepat. */
+    private fun parallelRows(h: Int, work: (Int, Int) -> Unit) {
+        val n = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
+        if (n == 1) { work(0, h); return }
+        val chunk = (h + n - 1) / n
+        val threads = (0 until n).map { i ->
+            Thread {
+                val a = i * chunk
+                val b = min(h, a + chunk)
+                if (a < b) work(a, b)
+            }.also { it.start() }
+        }
+        threads.forEach { it.join() }
     }
 
     private fun boxBlur(a: FloatArray, w: Int, h: Int, r: Int): FloatArray {

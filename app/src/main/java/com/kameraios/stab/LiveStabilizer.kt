@@ -29,6 +29,17 @@ class LiveStabilizer(context: Context) : SensorEventListener {
     @Volatile private var front = false
     @Volatile private var tau = 0.35f
     @Volatile private var crop = 0.12f
+    @Volatile var invert = false          // balik arah koreksi bila terasa terbalik di HP
+    @Volatile var applying = true         // true: koreksi dipakai di video; false: hanya merekam gyro
+
+    // ---- log gyro untuk stabilizer galeri (gerak yang tersisa di video hasil rekam) ----
+    private val logLock = Any()
+    @Volatile private var logging = false
+    private var lt = LongArray(8192)
+    private var lx = FloatArray(8192)
+    private var ly = FloatArray(8192)
+    private var lz = FloatArray(8192)
+    private var ln = 0
 
     private val n = 1024
     private val ts = LongArray(n)
@@ -62,7 +73,7 @@ class LiveStabilizer(context: Context) : SensorEventListener {
         }
         val th = HandlerThread("kameraios-livestab").also { it.start() }
         thread = th
-        running = sm.registerListener(this, g, 4000, Handler(th.looper)) // ~250 Hz
+        running = sm.registerListener(this, g, 5000, Handler(th.looper)) // 200 Hz (tanpa izin khusus)
     }
 
     @Synchronized
@@ -82,6 +93,7 @@ class LiveStabilizer(context: Context) : SensorEventListener {
         ry += e.values[1] * dt
         rz += e.values[2] * dt
 
+        val p2x = a2x; val p2y = a2y; val p2z = a2z
         val a = 1.0 - exp(-dt / tau.toDouble())
         a1x += (rx - a1x) * a; a2x += (a1x - a2x) * a
         a1y += (ry - a1y) * a; a2y += (a1y - a2y) * a
@@ -100,7 +112,21 @@ class LiveStabilizer(context: Context) : SensorEventListener {
         if (abs(dy) > maxY) { val c = if (dy > 0) maxY else -maxY; a1y += dy - c; a2y += dy - c; dy = c }
         if (abs(dz) > maxZ) { val c = if (dz > 0) maxZ else -maxZ; a1z += dz - c; a2z += dz - c; dz = c }
 
-        val sign = if (front) -1f else 1f
+        if (logging && dt > 0.0) {
+            // gerak yang MASIH ada di video: laju jalur halus bila koreksi dipakai, selain itu gyro mentah
+            val ox = if (applying) ((a2x - p2x) / dt).toFloat() else e.values[0]
+            val oy = if (applying) ((a2y - p2y) / dt).toFloat() else e.values[1]
+            val oz = if (applying) ((a2z - p2z) / dt).toFloat() else e.values[2]
+            synchronized(logLock) {
+                if (ln == lt.size) {
+                    val c = lt.size * 2
+                    lt = lt.copyOf(c); lx = lx.copyOf(c); ly = ly.copyOf(c); lz = lz.copyOf(c)
+                }
+                lt[ln] = t; lx[ln] = ox; ly[ln] = oy; lz[ln] = oz; ln++
+            }
+        }
+
+        val sign = (if (front) -1f else 1f) * (if (invert) -1f else 1f)
         val sx = (-sign * tan(dy) / tanHalfH).toFloat()
         val sy = (sign * tan(dx) / tanHalfV).toFloat()
         val roll = dz.toFloat()
@@ -114,6 +140,19 @@ class LiveStabilizer(context: Context) : SensorEventListener {
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    fun beginLog() { synchronized(logLock) { ln = 0 }; logging = true }
+
+    /** Hentikan log; hasil: waktu, wx, wy, wz (laju sudut sisa di video). */
+    fun endLog(): GyroLog? {
+        logging = false
+        synchronized(logLock) {
+            if (ln < 3) return null
+            return GyroLog(lt.copyOf(ln), lx.copyOf(ln), ly.copyOf(ln), lz.copyOf(ln))
+        }
+    }
+
+    class GyroLog(val t: LongArray, val x: FloatArray, val y: FloatArray, val z: FloatArray)
 
     /** Koreksi (geser x, geser y dalam NDC, roll rad) untuk frame dengan timestamp [tsNs]. */
     fun lookup(tsNs: Long, out: FloatArray) {
