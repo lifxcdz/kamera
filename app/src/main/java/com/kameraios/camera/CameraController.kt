@@ -93,7 +93,7 @@ class CameraController(private val context: Context) {
     var mode by mutableStateOf(CaptureMode.PHOTO); private set
     var stab by mutableStateOf(StabMode.PRO); private set
     var cinematic by mutableStateOf(false); private set
-    var blur by mutableFloatStateOf(0.7f); private set
+    var blur by mutableFloatStateOf(0.5f); private set
     var backLens by mutableStateOf(true); private set
     var isRecording by mutableStateOf(false); private set
     var seconds by mutableIntStateOf(0); private set
@@ -223,7 +223,7 @@ class CameraController(private val context: Context) {
             val withLive = mode == CaptureMode.PHOTO && live
             val ic = ImageCapture.Builder()
                 .setCaptureMode(
-                    if (withLive) ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+                    if (withLive || mode == CaptureMode.AI) ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
                     else ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY,
                 )
                 .setFlashMode(flashToCx())
@@ -321,7 +321,7 @@ class CameraController(private val context: Context) {
     fun toggleCinematic() {
         cinematic = !cinematic
         processor.cinematic = cinematic && mode == CaptureMode.VIDEO
-        if (cinematic) message = "Ketuk benda untuk memilih fokus, latarnya jadi blur"
+        if (cinematic) message = "Sinematik: orang tetap tajam, latar di-blur otomatis"
     }
 
     fun changeBlur(v: Float) {
